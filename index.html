@@ -1,0 +1,719 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>عدّاء الصحراء</title>
+  <style>
+    html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#1b1035; font-family:system-ui,-apple-system,"Segoe UI",Tahoma,Arial,sans-serif; }
+    #game { width:100%; height:100%; }
+    canvas { display:block; margin:0 auto; touch-action:none; }
+    #loading { position:fixed; inset:0; display:grid; place-items:center; color:#fff7e6; background:linear-gradient(#2b1658,#7c2d5e 55%,#e76f51); font-size:24px; font-weight:700; }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+</head>
+<body>
+<div id="loading">جاري تجهيز عدّاء الصحراء…</div>
+<div id="game"></div>
+<script>
+(function () {
+  'use strict';
+  if (!window.Phaser) {
+    document.getElementById('loading').textContent = 'تعذر تحميل محرك اللعبة. تحقق من الاتصال ثم حدّث الصفحة.';
+    return;
+  }
+
+  const W = 960, H = 540, GROUND_Y = 468;
+
+  class RunnerScene extends Phaser.Scene {
+    constructor() { super('runner'); }
+
+    create() {
+      document.getElementById('loading').style.display = 'none';
+      this.state = 'ready';
+      this.score = 0;
+      this.coinsCollected = 0;
+      this.speed = 390;
+      this.best = Number(localStorage.getItem('desert-dash-best') || 0);
+      this.jumpCount = 0;
+      this.ducking = false;
+      this.spawnAt = 0;
+      this.coinAt = 0;
+      this.lastPointerY = null;
+      this.gameOverAt = 0;
+      this.shield = false;
+      this.magnetUntil = 0;
+      this.doubleUntil = 0;
+      this.powerAt = 0;
+      this.powerIndex = 0;
+      this.nextMilestone = 500;
+      this.paused = false;
+      this.pausedAt = 0;
+      this.muted = localStorage.getItem('desert-dash-muted') === '1';
+      this.audioCtx = null;
+      this.lastDustAt = 0;
+      this.lives = 1;
+      this.dashingUntil = 0;
+      this.dashReadyAt = 0;
+      this.combo = 0;
+      this.comboUntil = 0;
+      this.zoneIndex = 0;
+      this.totalCoins = Number(localStorage.getItem('desert-dash-total-coins') || 0);
+      this.zones = [
+        { name: 'غروب الصحراء', skyTop: 0x2b1658, skyBottom: 0xf4a261, far: 0x9d4edd, near: 0xbc4749, celestial: 0xffd166 },
+        { name: 'ليل النجوم', skyTop: 0x050816, skyBottom: 0x273469, far: 0x3a0ca3, near: 0x4361ee, celestial: 0xf1faee },
+        { name: 'واحة الفجر', skyTop: 0x073b4c, skyBottom: 0x06d6a0, far: 0x118ab2, near: 0x2a9d8f, celestial: 0xffe8a3 }
+      ];
+
+      this.makeTextures();
+      this.drawBackground();
+
+      this.ground = this.physics.add.staticImage(W / 2, GROUND_Y + 36, 'ground');
+      this.ground.refreshBody();
+
+      this.player = this.physics.add.sprite(150, GROUND_Y - 44, 'runner1');
+      this.player.setCollideWorldBounds(true);
+      this.player.body.setSize(38, 76).setOffset(17, 8);
+      this.player.setDepth(5);
+      this.physics.add.collider(this.player, this.ground);
+
+      this.obstacles = this.physics.add.group();
+      this.coins = this.physics.add.group();
+      this.powerups = this.physics.add.group();
+      this.shieldBubble = this.add.circle(150, GROUND_Y - 44, 58, 0x4cc9f0, 0.16)
+        .setStrokeStyle(4, 0x90e0ef, 0.9).setDepth(6).setVisible(false);
+      this.dust = this.add.particles(0, 0, 'dust', {
+        speed: { min: 35, max: 110 }, angle: { min: 150, max: 205 },
+        scale: { start: 0.75, end: 0 }, alpha: { start: 0.55, end: 0 },
+        lifespan: 520, emitting: false
+      }).setDepth(4);
+      this.sparks = this.add.particles(0, 0, 'dust', {
+        speed: { min: 70, max: 210 }, scale: { start: 0.55, end: 0 },
+        alpha: { start: 1, end: 0 }, lifespan: 460, emitting: false, tint: 0xffd60a
+      }).setDepth(11);
+      this.physics.add.collider(this.obstacles, this.ground);
+      this.physics.add.overlap(this.player, this.obstacles, (player, obstacle) => this.hitObstacle(obstacle), null, this);
+      this.physics.add.overlap(this.player, this.coins, (player, coin) => {
+        const cx = coin.x, cy = coin.y;
+        coin.destroy();
+        this.coinsCollected += 1;
+        this.combo = this.time.now < this.comboUntil ? Math.min(20, this.combo + 1) : 1;
+        this.comboUntil = this.time.now + 2600;
+        const value = (this.time.now < this.doubleUntil ? 50 : 25) + Math.min(30, (this.combo - 1) * 3);
+        this.totalCoins += 1;
+        localStorage.setItem('desert-dash-total-coins', String(this.totalCoins));
+        if (this.combo === 10) this.flashText(W / 2, 128, 'سلسلة ×10! 🔥');
+        this.score += value;
+        this.sparks.explode(10, cx, cy);
+        this.playTone(880, 0.09, 'sine', 1320);
+        this.flashText(cx, cy - 18, '+' + value);
+      }, null, this);
+      this.physics.add.overlap(this.player, this.powerups, (player, power) => this.collectPower(power), null, this);
+
+      this.createHud();
+      this.createOverlay();
+      this.createControls();
+
+      this.input.keyboard.on('keydown-SPACE', () => this.primaryAction());
+      this.input.keyboard.on('keydown-UP', () => this.primaryAction());
+      this.input.keyboard.on('keydown-W', () => this.primaryAction());
+      this.input.keyboard.on('keydown-R', () => { if (this.state === 'over') this.restart(); });
+      this.input.keyboard.on('keydown-P', () => this.togglePause());
+      this.input.keyboard.on('keydown-M', () => this.toggleMute());
+      this.input.keyboard.on('keydown-X', () => this.dash());
+      this.input.keyboard.on('keydown-D', () => this.dash());
+      this.input.keyboard.on('keydown-SHIFT', () => this.dash());
+      this.input.keyboard.on('keydown-DOWN', () => this.setDuck(true));
+      this.input.keyboard.on('keyup-DOWN', () => this.setDuck(false));
+      this.input.keyboard.on('keydown-S', () => this.setDuck(true));
+      this.input.keyboard.on('keyup-S', () => this.setDuck(false));
+
+      this.input.on('pointerdown', (pointer) => {
+        this.lastPointerY = pointer.y;
+        if (pointer.y > H - 118 && (pointer.x < 130 || pointer.x > W - 225)) return;
+        if (pointer.y < 82 && pointer.x > W / 2 - 105 && pointer.x < W / 2 + 105) return;
+        this.primaryAction();
+      });
+      this.input.on('pointermove', (pointer) => {
+        if (!pointer.isDown || this.lastPointerY === null) return;
+        if (pointer.y - this.lastPointerY > 45) { this.setDuck(true); this.lastPointerY = pointer.y; }
+      });
+      this.input.on('pointerup', () => { this.lastPointerY = null; this.setDuck(false); });
+    }
+
+    makeTextures() {
+      const g = this.make.graphics({ x: 0, y: 0 }, false);
+
+      const runner = (key, legSwing) => {
+        g.clear();
+        // scarf
+        g.fillStyle(0xe63946, 1); g.fillTriangle(22, 30, 2, 20, 8, 42);
+        // legs
+        g.lineStyle(10, 0x22304a, 1);
+        g.lineBetween(34, 58, 34 + legSwing, 82);
+        g.lineBetween(42, 58, 42 - legSwing, 82);
+        // shoes
+        g.fillStyle(0xffd166, 1);
+        g.fillRoundedRect(24 + legSwing, 79, 22, 8, 4);
+        g.fillRoundedRect(32 - legSwing, 79, 22, 8, 4);
+        // body
+        g.fillStyle(0x118ab2, 1); g.fillRoundedRect(24, 28, 30, 36, 10);
+        g.fillStyle(0xffd166, 1); g.fillRect(24, 52, 30, 7);
+        // arm
+        g.lineStyle(9, 0xf2b880, 1); g.lineBetween(48, 38, 62, 52 - legSwing / 2);
+        // head + cap
+        g.fillStyle(0xf2b880, 1); g.fillCircle(42, 18, 16);
+        g.fillStyle(0x06d6a0, 1); g.fillEllipse(42, 7, 38, 16); g.fillRect(48, 7, 24, 7);
+        g.fillStyle(0x17202a, 1); g.fillCircle(50, 18, 3);
+        g.generateTexture(key, 76, 90);
+      };
+      runner('runner1', 13);
+      runner('runner2', -13);
+
+      g.clear();
+      g.fillStyle(0xf4a261, 1); g.fillRect(0, 0, 960, 72);
+      g.fillStyle(0xe76f51, 1); g.fillRect(0, 0, 960, 12);
+      g.fillStyle(0xc75146, 0.75);
+      for (let x = 18; x < 960; x += 72) g.fillRoundedRect(x, 34 + ((x / 72) % 2) * 12, 34, 7, 3);
+      g.generateTexture('ground', 960, 72);
+
+      g.clear();
+      g.fillStyle(0x2a9d8f, 1);
+      g.fillRoundedRect(24, 8, 24, 78, 12);
+      g.fillRoundedRect(2, 34, 18, 38, 9);
+      g.fillRoundedRect(52, 24, 18, 44, 9);
+      g.fillStyle(0x57cc99, 1); g.fillRoundedRect(31, 14, 7, 64, 4);
+      g.fillStyle(0xffd166, 1); g.fillCircle(36, 8, 7);
+      g.generateTexture('cactus', 72, 90);
+
+      g.clear();
+      g.fillStyle(0x6d6875, 1);
+      g.fillPoints([{x:4,y:58},{x:18,y:24},{x:48,y:8},{x:82,y:22},{x:96,y:58}], true);
+      g.fillStyle(0x9a8ea6, 1);
+      g.fillPoints([{x:20,y:52},{x:38,y:22},{x:62,y:18},{x:76,y:52}], true);
+      g.lineStyle(4, 0x4a4453, 0.8); g.lineBetween(38, 24, 52, 48); g.lineBetween(62, 20, 58, 44);
+      g.generateTexture('rock', 100, 62);
+
+      g.clear();
+      g.fillStyle(0x3a0ca3, 1); g.fillEllipse(38, 30, 58, 30);
+      g.fillStyle(0x7209b7, 1); g.fillTriangle(28, 28, 4, 4, 48, 18); g.fillTriangle(42, 28, 70, 2, 58, 30);
+      g.fillStyle(0xf72585, 1); g.fillTriangle(64, 28, 84, 34, 64, 40);
+      g.fillStyle(0xffffff, 1); g.fillCircle(58, 26, 6);
+      g.fillStyle(0x111111, 1); g.fillCircle(60, 26, 3);
+      g.generateTexture('bird', 88, 52);
+
+      g.clear();
+      g.fillStyle(0xffd60a, 1); g.fillCircle(18, 18, 16);
+      g.lineStyle(4, 0xf59e0b, 1); g.strokeCircle(18, 18, 14);
+      g.fillStyle(0xfff3b0, 1); g.fillCircle(12, 11, 5);
+      g.generateTexture('coin', 36, 36);
+
+      g.clear();
+      g.fillStyle(0xffffff, 0.92);
+      g.fillEllipse(45, 24, 70, 28); g.fillEllipse(78, 18, 58, 34); g.fillEllipse(108, 26, 66, 26);
+      g.generateTexture('cloud', 150, 48);
+
+      g.clear(); g.fillStyle(0xffffff, 1); g.fillCircle(8, 8, 8); g.generateTexture('dust', 16, 16);
+
+      g.clear();
+      g.fillStyle(0x4cc9f0, 1); g.fillPoints([{x:24,y:2},{x:44,y:10},{x:42,y:32},{x:24,y:48},{x:6,y:32},{x:4,y:10}], true);
+      g.fillStyle(0xcaf0f8, 1); g.fillPoints([{x:24,y:9},{x:37,y:14},{x:35,y:29},{x:24,y:40},{x:13,y:29},{x:11,y:14}], true);
+      g.generateTexture('power-shield', 48, 50);
+
+      g.clear();
+      g.lineStyle(13, 0xe63946, 1); g.beginPath(); g.arc(25, 25, 17, Math.PI, 0, false); g.strokePath();
+      g.lineStyle(13, 0xf1faee, 1); g.lineBetween(8, 25, 8, 42); g.lineBetween(42, 25, 42, 42);
+      g.generateTexture('power-magnet', 50, 50);
+
+      g.clear(); g.fillStyle(0xffd60a, 1);
+      g.fillStar(26, 26, 5, 11, 24, -Math.PI / 2);
+      g.lineStyle(3, 0xf59e0b, 1); g.strokeStar(26, 26, 5, 11, 24, -Math.PI / 2);
+      g.generateTexture('power-star', 52, 52);
+
+      g.clear(); g.fillStyle(0xef476f, 1);
+      g.fillCircle(17, 18, 13); g.fillCircle(35, 18, 13);
+      g.fillTriangle(5, 24, 47, 24, 26, 50);
+      g.fillStyle(0xffc8dd, 1); g.fillCircle(15, 13, 5);
+      g.generateTexture('power-heart', 52, 52);
+
+      g.clear(); g.lineStyle(5, 0xb08968, 1);
+      for (let i = 0; i < 7; i++) { g.beginPath(); g.arc(30, 30, 8 + i * 3.2, i * 0.8, i * 0.8 + 4.4, false); g.strokePath(); }
+      g.lineStyle(4, 0x7f5539, 1); g.lineBetween(8, 42, 52, 16); g.lineBetween(14, 12, 48, 48);
+      g.generateTexture('tumbleweed', 60, 60);
+      g.destroy();
+    }
+
+    drawBackground() {
+      this.sky = this.add.graphics().setDepth(0);
+      this.stars = this.add.graphics().setDepth(1).setVisible(false);
+      for (let i = 0; i < 90; i++) {
+        this.stars.fillStyle(0xffffff, 0.45 + Math.random() * 0.55);
+        this.stars.fillCircle(Math.random() * W, Math.random() * 300, Math.random() * 2 + 0.7);
+      }
+      this.drawSky();
+
+      this.clouds = [];
+      for (let i = 0; i < 6; i++) {
+        const cloud = this.add.image(90 + i * 175, 62 + (i % 3) * 42, 'cloud')
+          .setAlpha(0.55).setScale(0.65 + (i % 2) * 0.25).setDepth(1);
+        this.clouds.push(cloud);
+      }
+
+      this.dunesFar = this.add.graphics().setDepth(2);
+      this.dunesNear = this.add.graphics().setDepth(3);
+      this.duneOffset = 0;
+      this.drawDunes(this.dunesFar, 392, this.zones[0].far, 0.48, 0);
+      this.drawDunes(this.dunesNear, 432, this.zones[0].near, 0.72, 90);
+    }
+
+    drawSky() {
+      const zone = this.zones[this.zoneIndex];
+      this.sky.clear();
+      this.sky.fillGradientStyle(zone.skyTop, zone.skyTop, zone.skyBottom, zone.skyBottom, 1);
+      this.sky.fillRect(0, 0, W, H);
+      this.sky.fillStyle(zone.celestial, 0.35); this.sky.fillCircle(790, 112, 80);
+      this.sky.fillStyle(zone.celestial, 1); this.sky.fillCircle(790, 112, 54);
+      if (this.zoneIndex === 1) {
+        this.sky.fillStyle(zone.skyTop, 1); this.sky.fillCircle(818, 96, 48);
+      }
+      if (this.stars) this.stars.setVisible(this.zoneIndex === 1);
+    }
+
+    setZone(index) {
+      if (index === this.zoneIndex) return;
+      this.zoneIndex = index;
+      this.drawSky();
+      this.flashText(W / 2, 112, '🌍 ' + this.zones[index].name);
+      this.playTone(587, 0.16, 'triangle', 880);
+    }
+
+    drawDunes(graphics, baseY, color, alpha, offset) {
+      graphics.clear();
+      graphics.fillStyle(color, alpha);
+      graphics.beginPath();
+      graphics.moveTo(-80, GROUND_Y);
+      for (let x = -80; x <= W + 160; x += 40) {
+        const y = baseY - Math.abs(Math.sin((x + offset) / 135)) * 72;
+        graphics.lineTo(x, y);
+      }
+      graphics.lineTo(W + 160, GROUND_Y);
+      graphics.closePath();
+      graphics.fillPath();
+    }
+
+    createHud() {
+      const style = { fontFamily: 'system-ui, Tahoma, Arial', fontSize: '30px', fontStyle: 'bold', color: '#ffffff', stroke: '#3b185f', strokeThickness: 5 };
+      this.scoreText = this.add.text(W - 24, 20, 'النقاط: 0', style).setOrigin(1, 0).setDepth(10);
+      this.bestText = this.add.text(24, 20, 'الأفضل: ' + Math.floor(this.best), { ...style, fontSize: '22px' }).setOrigin(0, 0).setDepth(10);
+      this.coinText = this.add.text(W - 24, 60, '● 0', { ...style, fontSize: '24px', color: '#ffd60a' }).setOrigin(1, 0).setDepth(10);
+      this.livesText = this.add.text(24, 58, '❤', { ...style, fontSize: '24px', color: '#ef476f' }).setOrigin(0, 0).setDepth(10);
+      this.comboText = this.add.text(W / 2, 96, '', { ...style, fontSize: '22px', color: '#ffd166' }).setOrigin(0.5, 0).setDepth(10);
+      this.powerText = this.add.text(W / 2, 66, '', { ...style, fontSize: '21px', color: '#90e0ef' }).setOrigin(0.5, 0).setDepth(10);
+      this.pauseText = this.add.text(W / 2, H / 2 - 20, 'إيقاف مؤقت\nاضغط P أو ▶ للمتابعة', {
+        fontFamily: 'system-ui, Tahoma, Arial', fontSize: '42px', fontStyle: 'bold', color: '#ffffff', align: 'center',
+        stroke: '#3b185f', strokeThickness: 7
+      }).setOrigin(0.5).setDepth(30).setVisible(false);
+      const hudButton = (x, label, action) => {
+        const btn = this.add.circle(x, 42, 27, 0x1b1035, 0.58).setStrokeStyle(2, 0xffffff, 0.8)
+          .setDepth(15).setInteractive({ useHandCursor: true });
+        const txt = this.add.text(x, 41, label, { fontSize: '25px', color: '#ffffff' }).setOrigin(0.5).setDepth(16);
+        btn.on('pointerdown', (pointer, lx, ly, event) => { event.stopPropagation(); action(); });
+        return txt;
+      };
+      this.pauseButtonText = hudButton(W / 2 - 42, '⏸', () => this.togglePause());
+      this.muteButtonText = hudButton(W / 2 + 42, this.muted ? '🔇' : '🔊', () => this.toggleMute());
+    }
+
+    createOverlay() {
+      this.overlay = this.add.container(0, 0).setDepth(20);
+      const panel = this.add.graphics();
+      panel.fillStyle(0x1b1035, 0.72); panel.fillRoundedRect(230, 92, 500, 292, 28);
+      panel.lineStyle(3, 0xffd166, 0.9); panel.strokeRoundedRect(230, 92, 500, 292, 28);
+      this.titleText = this.add.text(W / 2, 138, 'عدّاء الصحراء', {
+        fontFamily: 'system-ui, Tahoma, Arial', fontSize: '54px', fontStyle: 'bold', color: '#ffd166'
+      }).setOrigin(0.5);
+      this.messageText = this.add.text(W / 2, 228,
+        'اقفز فوق العوائق وانحنِ تحت الطيور.\nاجمع الدرع والمغناطيس ونجمة النقاط المضاعفة!', {
+          fontFamily: 'system-ui, Tahoma, Arial', fontSize: '25px', color: '#ffffff', align: 'center', lineSpacing: 10
+        }).setOrigin(0.5);
+      this.actionText = this.add.text(W / 2, 332, 'اضغط للبدء', {
+        fontFamily: 'system-ui, Tahoma, Arial', fontSize: '30px', fontStyle: 'bold', color: '#06d6a0'
+      }).setOrigin(0.5);
+      this.overlay.add([panel, this.titleText, this.messageText, this.actionText]);
+      this.tweens.add({ targets: this.actionText, alpha: 0.35, duration: 650, yoyo: true, repeat: -1 });
+    }
+
+    createControls() {
+      const makeButton = (x, label, down, up) => {
+        const circle = this.add.circle(x, H - 58, 42, 0x1b1035, 0.55)
+          .setStrokeStyle(3, 0xffffff, 0.75).setDepth(15).setInteractive({ useHandCursor: true });
+        const text = this.add.text(x, H - 60, label, {
+          fontFamily: 'system-ui, Tahoma, Arial', fontSize: '34px', fontStyle: 'bold', color: '#ffffff'
+        }).setOrigin(0.5).setDepth(16);
+        circle.on('pointerdown', (pointer, localX, localY, event) => { event.stopPropagation(); down(); });
+        circle.on('pointerup', up);
+        circle.on('pointerout', up);
+        return [circle, text];
+      };
+      makeButton(66, '↓', () => this.setDuck(true), () => this.setDuck(false));
+      makeButton(W - 66, '↑', () => this.primaryAction(), () => {});
+      makeButton(W - 162, '⚡', () => this.dash(), () => {});
+      this.add.text(W / 2, H - 28, 'لمس للقفز مرتين • ↓ انحناء • ⚡ اندفاع يكسر العوائق', {
+        fontFamily: 'system-ui, Tahoma, Arial', fontSize: '18px', color: '#ffffff'
+      }).setOrigin(0.5).setAlpha(0.85).setDepth(15);
+    }
+
+    playTone(freq, duration = 0.12, type = 'sine', endFreq = null) {
+      if (this.muted) return;
+      try {
+        this.audioCtx = this.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        if (this.audioCtx.state === 'suspended') this.audioCtx.resume();
+        const t = this.audioCtx.currentTime;
+        const osc = this.audioCtx.createOscillator();
+        const gain = this.audioCtx.createGain();
+        osc.type = type; osc.frequency.setValueAtTime(freq, t);
+        if (endFreq) osc.frequency.exponentialRampToValueAtTime(endFreq, t + duration);
+        gain.gain.setValueAtTime(0.11, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+        osc.connect(gain).connect(this.audioCtx.destination);
+        osc.start(t); osc.stop(t + duration);
+      } catch (e) { /* الصوت اختياري */ }
+    }
+
+    toggleMute() {
+      this.muted = !this.muted;
+      localStorage.setItem('desert-dash-muted', this.muted ? '1' : '0');
+      if (this.muteButtonText) this.muteButtonText.setText(this.muted ? '🔇' : '🔊');
+      if (!this.muted) this.playTone(660, 0.08, 'sine', 880);
+    }
+
+    togglePause() {
+      if (this.state !== 'playing') return;
+      if (!this.paused) {
+        this.paused = true; this.pausedAt = this.time.now;
+        this.physics.world.pause();
+        this.pauseText.setVisible(true);
+        this.pauseButtonText.setText('▶');
+      } else {
+        const delta = this.time.now - this.pausedAt;
+        this.spawnAt += delta; this.coinAt += delta; this.powerAt += delta;
+        if (this.magnetUntil) this.magnetUntil += delta;
+        if (this.doubleUntil) this.doubleUntil += delta;
+        this.paused = false;
+        this.physics.world.resume();
+        this.pauseText.setVisible(false);
+        this.pauseButtonText.setText('⏸');
+      }
+    }
+
+    dash() {
+      if (this.state !== 'playing' || this.paused || this.time.now < this.dashReadyAt) return;
+      this.dashingUntil = this.time.now + 620;
+      this.dashReadyAt = this.time.now + 4200;
+      this.playTone(240, 0.22, 'sawtooth', 920);
+      this.tweens.killTweensOf(this.player);
+      this.tweens.add({ targets: this.player, x: 285, duration: 170, ease: 'Quad.easeOut', yoyo: true, hold: 220,
+        onComplete: () => { if (this.state === 'playing') this.player.x = 150; } });
+      for (let i = 0; i < 5; i++) {
+        this.time.delayedCall(i * 70, () => this.sparks.explode(5, this.player.x - 35, this.player.y + Phaser.Math.Between(-28, 30)));
+      }
+    }
+
+    primaryAction() {
+      if (this.paused) { this.togglePause(); return; }
+      if (this.state === 'ready') { this.startGame(); return; }
+      if (this.state === 'over') {
+        if (this.time.now - this.gameOverAt > 650) this.restart();
+        return;
+      }
+      this.jump();
+    }
+
+    startGame() {
+      this.state = 'playing';
+      this.overlay.setVisible(false);
+      this.spawnAt = this.time.now + 850;
+      this.coinAt = this.time.now + 1500;
+      this.powerAt = this.time.now + 7000;
+      this.playTone(523, 0.1, 'triangle', 784);
+      this.jump();
+    }
+
+    restart() {
+      this.obstacles.clear(true, true);
+      this.coins.clear(true, true);
+      this.powerups.clear(true, true);
+      this.shield = false; this.shieldBubble.setVisible(false);
+      this.magnetUntil = 0; this.doubleUntil = 0; this.nextMilestone = 500;
+      this.lives = 1; this.combo = 0; this.comboUntil = 0;
+      this.dashingUntil = 0; this.dashReadyAt = 0;
+      this.zoneIndex = 0; this.drawSky();
+      if (this.paused) this.togglePause();
+      this.score = 0;
+      this.coinsCollected = 0;
+      this.speed = 390;
+      this.player.clearTint();
+      this.player.setPosition(150, GROUND_Y - 44).setVelocity(0, 0).setAngle(0);
+      this.setDuck(false);
+      this.state = 'ready';
+      this.titleText.setText('عدّاء الصحراء');
+      this.messageText.setText('اقفز فوق العوائق وانحنِ تحت الطيور.\nاجمع الدرع والمغناطيس ونجمة النقاط المضاعفة!');
+      this.actionText.setText('اضغط للبدء');
+      this.overlay.setVisible(true);
+      this.updateHud();
+    }
+
+    jump() {
+      if (this.state !== 'playing' || this.ducking) return;
+      const grounded = this.player.body.blocked.down || this.player.body.touching.down;
+      if (grounded) this.jumpCount = 0;
+      if (this.jumpCount < 2) {
+        this.player.setVelocityY(this.jumpCount === 0 ? -760 : -680);
+        this.jumpCount += 1;
+        this.playTone(this.jumpCount === 1 ? 420 : 620, 0.13, 'triangle', this.jumpCount === 1 ? 720 : 980);
+        this.tweens.add({ targets: this.player, angle: this.jumpCount === 2 ? 360 : -8, duration: 360, ease: 'Quad.easeOut',
+          onComplete: () => this.player.setAngle(0) });
+      }
+    }
+
+    setDuck(value) {
+      this.ducking = value && this.state === 'playing';
+      if (!this.player) return;
+      if (this.ducking) {
+        this.player.setScale(1.08, 0.68);
+        this.player.body.setSize(48, 48).setOffset(14, 38);
+        if (!(this.player.body.blocked.down || this.player.body.touching.down)) {
+          this.player.setVelocityY(Math.max(this.player.body.velocity.y, 980));
+        }
+      } else {
+        this.player.setScale(1, 1);
+        this.player.body.setSize(38, 76).setOffset(17, 8);
+      }
+    }
+
+    spawnObstacle() {
+      const roll = Math.random();
+      let obstacle;
+      if (roll < 0.34) {
+        obstacle = this.obstacles.create(W + 70, GROUND_Y - 43, 'cactus');
+        obstacle.body.setSize(38, 82).setOffset(17, 8);
+      } else if (roll < 0.62) {
+        obstacle = this.obstacles.create(W + 80, GROUND_Y - 29, 'rock');
+        obstacle.body.setSize(82, 48).setOffset(9, 14);
+      } else if (roll < 0.82) {
+        obstacle = this.obstacles.create(W + 70, GROUND_Y - 30, 'tumbleweed');
+        obstacle.body.setCircle(24, 6, 6);
+        this.tweens.add({ targets: obstacle, angle: -360, duration: 850, repeat: -1 });
+      } else {
+        obstacle = this.obstacles.create(W + 80, GROUND_Y - 104, 'bird');
+        obstacle.body.setSize(62, 30).setOffset(12, 10);
+        this.tweens.add({ targets: obstacle, y: obstacle.y - 18, duration: 420, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+      }
+      obstacle.setImmovable(true).setDepth(4);
+      obstacle.body.allowGravity = false;
+      obstacle.setVelocityX(-this.speed);
+
+      const gap = Phaser.Math.Between(1050, 1650) - Math.min(330, (this.speed - 390) * 0.55);
+      this.spawnAt = this.time.now + Math.max(760, gap);
+    }
+
+    spawnCoins() {
+      const baseY = Phaser.Math.Between(GROUND_Y - 210, GROUND_Y - 105);
+      const count = Phaser.Math.Between(4, 7);
+      for (let i = 0; i < count; i++) {
+        const coin = this.coins.create(W + 60 + i * 48, baseY - Math.sin(i / Math.max(1, count - 1) * Math.PI) * 42, 'coin');
+        coin.setDepth(4);
+        coin.body.allowGravity = false;
+        coin.setVelocityX(-this.speed);
+        this.tweens.add({ targets: coin, scaleX: 0.25, duration: 360, yoyo: true, repeat: -1 });
+      }
+      this.coinAt = this.time.now + Phaser.Math.Between(2600, 4800);
+    }
+
+    spawnPower() {
+      const kinds = ['shield', 'magnet', 'star', 'heart'];
+      const kind = kinds[this.powerIndex++ % kinds.length];
+      const power = this.powerups.create(W + 70, Phaser.Math.Between(GROUND_Y - 230, GROUND_Y - 130), 'power-' + kind);
+      power.setData('kind', kind).setDepth(5);
+      power.body.allowGravity = false;
+      power.setVelocityX(-this.speed);
+      this.tweens.add({ targets: power, y: power.y - 16, duration: 650, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+      this.powerAt = this.time.now + Phaser.Math.Between(11000, 16000);
+    }
+
+    collectPower(power) {
+      const kind = power.getData('kind');
+      const x = power.x, y = power.y;
+      power.destroy();
+      this.sparks.explode(18, x, y);
+      this.playTone(659, 0.12, 'triangle', 988);
+      if (kind === 'shield') {
+        this.shield = true; this.shieldBubble.setVisible(true);
+        this.flashText(x, y - 34, 'درع!');
+      } else if (kind === 'magnet') {
+        this.magnetUntil = this.time.now + 8000;
+        this.flashText(x, y - 34, 'مغناطيس العملات!');
+      } else if (kind === 'heart') {
+        this.lives = Math.min(3, this.lives + 1);
+        this.flashText(x, y - 34, 'قلب إضافي! ❤');
+      } else {
+        this.doubleUntil = this.time.now + 8000;
+        this.flashText(x, y - 34, 'نقاط مضاعفة!');
+      }
+    }
+
+    hitObstacle(obstacle) {
+      if (this.state !== 'playing') return;
+      if (this.time.now < this.dashingUntil) {
+        this.sparks.explode(34, obstacle.x, obstacle.y);
+        this.score += 50;
+        this.flashText(obstacle.x, obstacle.y - 55, 'تحطيم! +50');
+        this.playTone(180, 0.16, 'square', 90);
+        obstacle.destroy();
+        this.cameras.main.shake(110, 0.005);
+        return;
+      }
+      if (this.shield) {
+        this.shield = false;
+        this.shieldBubble.setVisible(false);
+        this.sparks.explode(28, obstacle.x, obstacle.y);
+        this.flashText(this.player.x, this.player.y - 80, 'الدرع حماك!');
+        this.playTone(220, 0.18, 'sawtooth', 110);
+        obstacle.destroy();
+        this.cameras.main.shake(150, 0.006);
+        this.player.setVelocityY(-520);
+        return;
+      }
+      if (this.lives > 1) {
+        this.lives -= 1;
+        this.sparks.explode(28, obstacle.x, obstacle.y);
+        this.flashText(this.player.x, this.player.y - 80, 'خسرت قلباً! ❤');
+        this.playTone(300, 0.2, 'sawtooth', 140);
+        obstacle.destroy();
+        this.cameras.main.shake(180, 0.008);
+        this.player.setVelocityY(-560);
+        this.dashingUntil = this.time.now + 900;
+        return;
+      }
+      this.endGame();
+    }
+
+    flashText(x, y, value) {
+      const text = this.add.text(x, y, value, {
+        fontFamily: 'system-ui, Tahoma, Arial', fontSize: '24px', fontStyle: 'bold', color: '#ffd60a',
+        stroke: '#3b185f', strokeThickness: 4
+      }).setOrigin(0.5).setDepth(12);
+      this.tweens.add({ targets: text, y: y - 42, alpha: 0, duration: 650, onComplete: () => text.destroy() });
+    }
+
+    updateHud() {
+      this.scoreText.setText('النقاط: ' + Math.floor(this.score));
+      this.bestText.setText('الأفضل: ' + Math.floor(Math.max(this.best, this.score)));
+      this.coinText.setText('● ' + this.coinsCollected);
+      const active = [];
+      if (this.shield) active.push('🛡 درع');
+      if (this.time.now < this.magnetUntil) active.push('🧲 ' + Math.ceil((this.magnetUntil - this.time.now) / 1000));
+      if (this.time.now < this.doubleUntil) active.push('⭐ ×2 ' + Math.ceil((this.doubleUntil - this.time.now) / 1000));
+      this.powerText.setText(active.join('   '));
+      this.livesText.setText('❤'.repeat(Math.max(0, this.lives)));
+      this.comboText.setText(this.combo > 1 && this.time.now < this.comboUntil ? 'سلسلة العملات ×' + this.combo : '');
+      if (this.state === 'playing' && this.time.now >= this.dashReadyAt) this.comboText.setText((this.comboText.text ? this.comboText.text + '   ' : '') + '⚡ الاندفاع جاهز');
+    }
+
+    endGame() {
+      if (this.state !== 'playing') return;
+      this.state = 'over';
+      this.gameOverAt = this.time.now;
+      this.best = Math.max(this.best, Math.floor(this.score));
+      localStorage.setItem('desert-dash-best', String(this.best));
+      this.player.setTint(0xff6b6b).setVelocity(0, -260);
+      this.obstacles.children.iterate((o) => o && o.setVelocityX(0));
+      this.coins.children.iterate((c) => c && c.setVelocityX(0));
+      this.cameras.main.shake(260, 0.012);
+      this.sparks.explode(30, this.player.x, this.player.y);
+      this.playTone(330, 0.35, 'sawtooth', 82);
+      this.titleText.setText('انتهت الجولة!');
+      this.messageText.setText('نقاطك: ' + Math.floor(this.score) + '\nالعملات: ' + this.coinsCollected + '   •   الأفضل: ' + this.best + '\nمجموع عملاتك عبر كل الجولات: ' + this.totalCoins);
+      this.actionText.setText('اضغط للعب من جديد');
+      this.time.delayedCall(420, () => this.overlay.setVisible(true));
+      this.updateHud();
+    }
+
+    update(time, delta) {
+      const dt = Math.min(delta, 50) / 1000;
+      this.clouds.forEach((cloud, i) => {
+        cloud.x -= (18 + i * 4) * dt * (this.state === 'playing' ? 2.2 : 1);
+        if (cloud.x < -110) cloud.x = W + 110;
+      });
+
+      if (this.state !== 'playing' || this.paused) return;
+
+      this.shieldBubble.setPosition(this.player.x, this.player.y);
+      const multiplier = this.time.now < this.doubleUntil ? 2 : 1;
+      this.speed = Math.min(820, this.speed + dt * 7.5);
+      this.score += dt * (18 + this.speed / 28) * multiplier;
+      if (this.score >= this.nextMilestone) { this.flashText(W / 2, 150, 'رائع! ' + this.nextMilestone + ' نقطة'); this.playTone(784, 0.14, 'triangle', 1175); this.nextMilestone += 500; }
+      this.duneOffset += this.speed * dt * 0.16;
+      this.setZone(Math.floor(this.score / 900) % this.zones.length);
+      const zone = this.zones[this.zoneIndex];
+      this.drawDunes(this.dunesFar, 392, zone.far, 0.48, this.duneOffset * 0.45);
+      this.drawDunes(this.dunesNear, 432, zone.near, 0.72, 90 + this.duneOffset);
+      if (this.combo && this.time.now >= this.comboUntil) this.combo = 0;
+
+      const grounded = this.player.body.blocked.down || this.player.body.touching.down;
+      if (grounded) {
+        this.jumpCount = 0;
+        if (!this.ducking) this.player.setTexture(Math.floor(time / 130) % 2 ? 'runner1' : 'runner2');
+      }
+
+      if (grounded && !this.ducking && time - this.lastDustAt > 110) {
+        this.lastDustAt = time;
+        this.dust.explode(2, this.player.x - 22, GROUND_Y - 4);
+      }
+      if (time >= this.spawnAt) this.spawnObstacle();
+      if (time >= this.coinAt) this.spawnCoins();
+      if (time >= this.powerAt) this.spawnPower();
+
+      this.obstacles.children.iterate((o) => {
+        if (!o) return;
+        o.setVelocityX(-this.speed);
+        if (!o.getData('passed') && o.x < this.player.x - 55) {
+          o.setData('passed', true);
+          this.score += 10 * multiplier;
+        }
+        if (o.x < -110) o.destroy();
+      });
+      this.powerups.children.iterate((power) => {
+        if (!power) return;
+        power.setVelocityX(-this.speed);
+        if (power.x < -70) power.destroy();
+      });
+      this.coins.children.iterate((c) => {
+        if (!c) return;
+        const dx = this.player.x - c.x, dy = this.player.y - c.y;
+        const dist = Math.hypot(dx, dy);
+        if (this.time.now < this.magnetUntil && dist < 280 && dist > 1) {
+          c.setVelocity(dx / dist * 620, dy / dist * 620);
+        } else {
+          c.setVelocity(-this.speed, 0);
+        }
+        if (c.x < -60) c.destroy();
+      });
+      this.updateHud();
+    }
+  }
+
+  new Phaser.Game({
+    type: Phaser.AUTO,
+    parent: 'game',
+    width: W,
+    height: H,
+    backgroundColor: '#2b1658',
+    scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
+    physics: { default: 'arcade', arcade: { gravity: { y: 1900 }, debug: false } },
+    scene: [RunnerScene]
+  });
+})();
+</script>
+</body>
+</html>
